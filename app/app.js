@@ -1,22 +1,15 @@
-// HomeLedger — state, routing and wiring. The site is one page with five
-// hash routes; every control below actually changes the state and re-renders.
+// HomeLedger v2 — state, routing and wiring. One page, six hash routes;
+// the month rides in the hash (e.g. #/transactions/2026-10) so a link
+// always lands on the same month. Every control changes live state and
+// re-renders; the seed data is never edited in place.
 
-import { TRANSACTIONS, BUDGETS, GOALS, MONTHLY_HISTORY } from './data.js';
-import { totalIncome, totalSpent } from './money.js';
-import { viewDashboard, viewTransactions, viewBudget, viewGoals, viewReports } from './views.js';
+import { TRANSACTIONS, BUDGETS, GOALS, MONTHLY_HISTORY, SET_ASIDE } from './data.js';
+import { incomeOf, spentOf, availableIn } from './money.js';
+import { viewDashboard, viewTransactions, viewBudget, viewGoals, viewBills, viewReports } from './views.js';
 
-const STORE_KEY = 'homeledger-v1';
+const KEY = 'homeledger-v2';
 
-function loadState() {
-  try {
-    const raw = window.localStorage.getItem(STORE_KEY);
-    if (raw) {
-      const s = JSON.parse(raw);
-      if (Array.isArray(s.txs) && s.budgets && Array.isArray(s.goals)) return s;
-    }
-  } catch (e) {
-    // Storage unavailable (private mode, hosted CSP): in-memory only.
-  }
+function freshState() {
   return {
     txs: TRANSACTIONS.map((t) => ({ ...t })),
     budgets: { ...BUDGETS },
@@ -27,42 +20,56 @@ function loadState() {
   };
 }
 
-const state = loadState();
-if (!state.history) state.history = MONTHLY_HISTORY.map((m) => ({ ...m }));
-if (!state.nextId) state.nextId = Math.max(...state.txs.map((t) => t.id), 0) + 1;
-
-function save() {
+function readState() {
   try {
-    window.localStorage.setItem(STORE_KEY, JSON.stringify(state));
-  } catch (e) {
-    // In-memory only; the site still works.
-  }
+    const raw = window.localStorage.getItem(KEY);
+    if (raw) {
+      const s = JSON.parse(raw);
+      if (Array.isArray(s.txs) && s.budgets && Array.isArray(s.goals)) return s;
+    }
+  } catch (e) { /* private mode: memory only */ }
+  return freshState();
 }
 
-const filters = { type: 'all', cat: 'All', q: '' };
+const state = readState();
+if (!state.nextId) state.nextId = Math.max(0, ...state.txs.map((t) => t.id)) + 1;
+
+function persist() {
+  try { window.localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* memory only */ }
+}
+
+const ui = { page: 'home', month: '2026-11', type: 'all', cat: 'All', q: '' };
 const view = document.getElementById('view');
 
-function route() {
-  const hash = window.location.hash || '#/';
-  const name = hash.replace(/^#\/?/, '').split('/')[0];
+function parseHash() {
+  const parts = (window.location.hash || '#/').replace(/^#\/?/, '').split('/');
+  const page = parts[0] || 'home';
+  ui.page = ['transactions', 'budget', 'goals', 'bills', 'reports'].includes(page) ? page : 'home';
+  if (/^2026-\d\d$/.test(parts[1] || '')) ui.month = parts[1];
+  if (ui.page === 'home' && /^2026-\d\d$/.test(parts[0] || '')) ui.month = parts[0];
+}
+
+function render() {
+  parseHash();
   document.querySelectorAll('nav a').forEach((a) => {
-    const r = (a.getAttribute('href') || '').replace(/^#\/?/, '').split('/')[0];
-    a.classList.toggle('active', r === name);
+    const r = (a.getAttribute('href') || '').replace(/^#\/?/, '').split('/')[0] || 'home';
+    a.classList.toggle('active', r === ui.page);
   });
-  if (name === 'transactions') view.innerHTML = viewTransactions(state, filters);
-  else if (name === 'budget') view.innerHTML = viewBudget(state);
-  else if (name === 'goals') view.innerHTML = viewGoals(state);
-  else if (name === 'reports') view.innerHTML = viewReports(state);
-  else view.innerHTML = viewDashboard(state);
+  if (ui.page === 'transactions') view.innerHTML = viewTransactions(state, ui);
+  else if (ui.page === 'budget') view.innerHTML = viewBudget(state, ui);
+  else if (ui.page === 'goals') view.innerHTML = viewGoals(state);
+  else if (ui.page === 'bills') view.innerHTML = viewBills();
+  else if (ui.page === 'reports') view.innerHTML = viewReports(state);
+  else view.innerHTML = viewDashboard(state, ui);
   window.scrollTo(0, 0);
 }
 
-function rerender() {
-  save();
-  route();
+function redraw() {
+  persist();
+  render();
 }
 
-function formError(form, msg) {
+function say(form, msg) {
   const el = form.querySelector('.form-error');
   if (el) el.textContent = msg || '';
   return !msg;
@@ -71,58 +78,80 @@ function formError(form, msg) {
 view.addEventListener('submit', (ev) => {
   ev.preventDefault();
   const form = ev.target;
+
   if (form.id === 'tx-form') {
     const d = new FormData(form);
     const amount = Number(d.get('amount'));
-    if (!d.get('payee').trim()) return formError(form, 'Add who was paid.');
-    if (!d.get('date')) return formError(form, 'Pick a date.');
-    if (!(amount > 0)) return formError(form, 'Amount must be more than $0.');
+    if (!String(d.get('payee') || '').trim()) return say(form, 'Add who was paid.');
+    if (!d.get('date')) return say(form, 'Pick a date.');
+    if (!(amount > 0)) return say(form, 'Amount must be more than $0.');
     const row = {
-      date: d.get('date'),
-      kind: d.get('kind'),
-      category: d.get('category'),
-      payee: d.get('payee').trim(),
-      note: (d.get('note') || '').trim(),
+      date: String(d.get('date')),
+      category: String(d.get('category')),
+      kind: String(d.get('kind')),
+      payee: String(d.get('payee')).trim(),
+      note: String(d.get('note') || '').trim(),
       amount: Math.round(amount * 100) / 100,
     };
     if (state.editing) {
-      const t = state.txs.find((t) => t.id === state.editing);
+      const t = state.txs.find((x) => x.id === state.editing);
       if (t) Object.assign(t, row);
       state.editing = null;
     } else {
       state.txs.push({ id: state.nextId++, ...row });
     }
-    rerender();
+    redraw();
   }
+
   if (form.id === 'goal-form') {
     const d = new FormData(form);
     const target = Number(d.get('target'));
     const saved = Number(d.get('saved') || 0);
-    if (!d.get('name').trim()) return formError(form, 'Give the goal a name.');
-    if (!(target > 0)) return formError(form, 'Target must be more than $0.');
-    if (saved < 0 || saved > target) return formError(form, 'Saved must be between $0 and the target.');
-    state.goals.push({ id: 'g' + Date.now(), name: d.get('name').trim(), detail: 'Added by the household', saved, target });
-    rerender();
+    const monthly = Number(d.get('monthly') || 0);
+    if (!String(d.get('name') || '').trim()) return say(form, 'Give the goal a name.');
+    if (!(target > 0)) return say(form, 'Target must be more than $0.');
+    if (saved < 0 || saved > target) return say(form, 'Saved must be between $0 and the target.');
+    if (!(monthly >= 0)) return say(form, 'Monthly must be $0 or more.');
+    state.goals.push({ id: 'g' + Date.now(), name: String(d.get('name')).trim(), detail: 'Added by the household', saved, target, monthly });
+    redraw();
   }
+
   if (form.classList.contains('contrib')) {
     const d = new FormData(form);
     const amount = Math.round(Number(d.get('amount')) * 100) / 100;
     const goal = state.goals.find((g) => g.id === form.dataset.goal);
     if (!goal) return;
-    const avail = totalIncome(state.txs) - totalSpent(state.txs);
-    if (!(amount > 0)) return formError(form, 'Amount must be more than $0.');
-    if (amount > avail) return formError(form, 'That is more than the ' + '$' + avail.toFixed(2) + ' left to budget.');
+    const free = incomeOf(state.txs, ui.month) - spentOf(state.txs, ui.month);
+    if (!(amount > 0)) return say(form, 'Amount must be more than $0.');
+    if (amount > free) return say(form, 'That is more than the ' + '$' + free.toFixed(2) + ' left to budget.');
     goal.saved = Math.round((goal.saved + amount) * 100) / 100;
     state.txs.push({
       id: state.nextId++,
-      date: '2026-11-28',
-      kind: 'expense',
+      date: ui.month + '-28',
       category: 'Savings',
+      kind: 'expense',
       payee: 'Transfer to ' + goal.name,
       note: 'Goal contribution',
       amount,
     });
-    rerender();
+    redraw();
+  }
+
+  if (form.classList.contains('cover-form')) {
+    const d = new FormData(form);
+    const cat = form.dataset.cat;
+    const from = String(d.get('from'));
+    const byCat = {};
+    for (const t of state.txs) {
+      if (t.kind === 'expense' && t.date.startsWith(ui.month)) byCat[t.category] = (byCat[t.category] || 0) + t.amount;
+    }
+    const shortfall = Math.round((0 - availableIn(state.budgets[cat] || 0, byCat[cat] || 0)) * 100) / 100;
+    const donorFree = availableIn(state.budgets[from] || 0, byCat[from] || 0);
+    if (shortfall <= 0) return;
+    if (donorFree < shortfall) return say(form, 'That category only has ' + '$' + donorFree.toFixed(2) + ' left.');
+    state.budgets[from] = Math.round((state.budgets[from] - shortfall) * 100) / 100;
+    state.budgets[cat] = Math.round((state.budgets[cat] + shortfall) * 100) / 100;
+    redraw();
   }
 });
 
@@ -132,19 +161,19 @@ view.addEventListener('click', (ev) => {
   const action = btn.dataset.action;
   if (action === 'cancel-edit') {
     state.editing = null;
-    rerender();
+    redraw();
   }
   if (action === 'edit-tx') {
     state.editing = Number(btn.dataset.id);
-    rerender();
+    redraw();
     const f = document.getElementById('tx-form');
     if (f) f.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
   if (action === 'del-tx') {
-    const t = state.txs.find((t) => t.id === Number(btn.dataset.id));
+    const t = state.txs.find((x) => x.id === Number(btn.dataset.id));
     if (t && window.confirm('Delete "' + t.payee + ' — $' + t.amount.toFixed(2) + '"?')) {
       state.txs = state.txs.filter((x) => x.id !== t.id);
-      rerender();
+      redraw();
     }
   }
   if (action === 'save-plan') {
@@ -153,7 +182,7 @@ view.addEventListener('click', (ev) => {
     const v = Number(input && input.value);
     if (input && v >= 0) {
       state.budgets[cat] = Math.round(v);
-      rerender();
+      redraw();
     }
   }
   if (action === 'preset') {
@@ -165,9 +194,9 @@ view.addEventListener('click', (ev) => {
 
 view.addEventListener('input', (ev) => {
   if (ev.target.id === 'f-q') {
-    filters.q = ev.target.value;
+    ui.q = ev.target.value;
     const pos = ev.target.selectionStart;
-    route();
+    render();
     const q = document.getElementById('f-q');
     if (q) {
       q.focus();
@@ -178,16 +207,15 @@ view.addEventListener('input', (ev) => {
 
 view.addEventListener('change', (ev) => {
   if (ev.target.id === 'f-type') {
-    filters.type = ev.target.value;
-    route();
+    ui.type = ev.target.value;
+    render();
   }
   if (ev.target.id === 'f-cat') {
-    filters.cat = ev.target.value;
-    route();
+    ui.cat = ev.target.value;
+    render();
   }
 });
 
-window.addEventListener('hashchange', route);
-
+window.addEventListener('hashchange', render);
 document.getElementById('year').textContent = String(new Date().getFullYear());
-route();
+render();
